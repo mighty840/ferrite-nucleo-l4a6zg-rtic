@@ -8,7 +8,6 @@ ferrite-sdk = { path = "../iotai_sdk/ferrite-sdk", features = ["cortex-m"] }
 cortex-m = { version = "0.7", features = ["inline-asm", "critical-section-single-core"] }
 cortex-m-rt = "0.7"
 cortex-m-rtic = "1.1"
-systick-monotonic = "1.0"
 stm32l4 = { version = "0.15", features = ["stm32l4x6", "rt"] }
 defmt = "0.3"
 defmt-rtt = "0.4"

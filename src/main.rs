@@ -1,15 +1,20 @@
 //! RTIC v1 ferrite-sdk example for the STM32 Nucleo-L4A6ZG.
 //!
-//! Uses cortex-m-rtic 1.1 with systick-monotonic for task scheduling.
-//! Demonstrates device key provisioning, metric collection, and chunk
-//! encoding with RTIC's priority-based task model.
+//! Uses cortex-m-rtic 1.1 with a TIM2-based 1 Hz hardware interrupt
+//! for periodic heartbeat and metric collection. Demonstrates device key
+//! provisioning, metric collection, and chunk encoding with RTIC's
+//! priority-based task model.
 //!
 //! Chunks are logged over RTT and can be forwarded to the ferrite-server
 //! using the `rtt_bridge.py` script.
 //!
+//! **Important:** Use `probe-rs attach` (not `probe-rs run`) for RTT
+//! monitoring, as `probe-rs run` causes repeated resets on this board.
+//! Flash first with `probe-rs download`, then attach separately.
+//!
 //! LEDs:
-//!   - LD2 (blue, PB7): triple flash on boot
-//!   - LD1 (green, PC7): toggled by heartbeat task (1 Hz)
+//!   - LD2 (blue, PB7): triple flash on boot, blinks during chunk encoding
+//!   - LD1 (green, PC7): toggled by heartbeat (1 Hz)
 
 #![no_std]
 #![no_main]
@@ -23,15 +28,14 @@ mod build_id {
     }
 }
 
-#[rtic::app(device = stm32l4::stm32l4x6, peripherals = true, dispatchers = [SPI1])]
+#[rtic::app(device = stm32l4::stm32l4x6, peripherals = true)]
 mod app {
-    use cortex_m::peripheral::DWT;
-    use systick_monotonic::Systick;
+    use core::sync::atomic::{AtomicU32, Ordering};
 
     use ferrite_sdk::{RamRegion, SdkConfig};
 
-    #[monotonic(binds = SysTick, default = true)]
-    type Mono = Systick<1000>; // 1000 Hz = 1 ms ticks
+    /// Seconds counter used as ticks_fn for ferrite-sdk.
+    static UPTIME_S: AtomicU32 = AtomicU32::new(0);
 
     #[shared]
     struct Shared {}
@@ -40,25 +44,21 @@ mod app {
     struct Local {
         gpiob: stm32l4::stm32l4x6::GPIOB,
         gpioc: stm32l4::stm32l4x6::GPIOC,
+        tim2: stm32l4::stm32l4x6::TIM2,
         counter: u32,
         led_green_on: bool,
     }
 
     #[init]
     fn init(cx: init::Context) -> (Shared, Local, init::Monotonics) {
-        let mut core = cx.core;
         let device = cx.device;
 
-        // Enable DWT cycle counter for ferrite-sdk ticks
-        core.DCB.enable_trace();
-        core.DWT.enable_cycle_counter();
-
-        // Enable GPIOB and GPIOC clocks
+        // Enable GPIOB, GPIOC, and TIM2 clocks
         device
             .RCC
             .ahb2enr
             .modify(|_, w| w.gpioben().set_bit().gpiocen().set_bit());
-        // Small delay for clock to stabilize
+        device.RCC.apb1enr1.modify(|_, w| w.tim2en().set_bit());
         cortex_m::asm::dsb();
 
         // Configure PB7 (blue LED) as push-pull output
@@ -99,7 +99,7 @@ mod app {
             device_id: "nucleo-l4a6zg-rtic-01",
             firmware_version: env!("CARGO_PKG_VERSION"),
             build_id: super::build_id::get(),
-            ticks_fn: || DWT::cycle_count() as u64,
+            ticks_fn: || UPTIME_S.load(Ordering::Relaxed) as u64 * 1000,
             ram_regions: &[RamRegion {
                 start: 0x20000000,
                 end: 0x20050000,
@@ -113,22 +113,23 @@ mod app {
             ferrite_sdk::device_key::device_key().unwrap_or(0)
         );
 
-        // Initialize SysTick monotonic at 4 MHz (MSI default clock)
-        let mono = Systick::new(core.SYST, 4_000_000);
-
-        // Schedule periodic tasks
-        heartbeat::spawn_after(systick_monotonic::ExtU64::secs(1)).ok();
-        metrics_report::spawn_after(systick_monotonic::ExtU64::secs(5)).ok();
+        // Configure TIM2 for 1 Hz interrupt (4 MHz MSI default clock)
+        // PSC = 3999 -> 1 kHz tick, ARR = 999 -> 1 Hz overflow
+        device.TIM2.psc.write(|w| unsafe { w.bits(3999) });
+        device.TIM2.arr.write(|w| w.bits(999));
+        device.TIM2.dier.write(|w| w.uie().set_bit()); // update interrupt enable
+        device.TIM2.cr1.write(|w| w.cen().set_bit()); // start timer
 
         (
             Shared {},
             Local {
                 gpiob: device.GPIOB,
                 gpioc: device.GPIOC,
+                tim2: device.TIM2,
                 counter: 0,
                 led_green_on: false,
             },
-            init::Monotonics(mono),
+            init::Monotonics(),
         )
     }
 
@@ -139,14 +140,20 @@ mod app {
         }
     }
 
-    #[task(local = [counter, led_green_on, gpioc, gpiob])]
-    fn heartbeat(cx: heartbeat::Context) {
+    /// TIM2 update interrupt — fires at 1 Hz.
+    #[task(binds = TIM2, local = [counter, led_green_on, gpioc, gpiob, tim2])]
+    fn tick(cx: tick::Context) {
+        let tim2 = cx.local.tim2;
         let counter = cx.local.counter;
         let led_on = cx.local.led_green_on;
         let gpioc = cx.local.gpioc;
         let gpiob = cx.local.gpiob;
 
+        // Clear the update interrupt flag
+        tim2.sr.modify(|_, w| w.uif().clear_bit());
+
         *counter += 1;
+        UPTIME_S.store(*counter, Ordering::Relaxed);
         *led_on = !*led_on;
 
         // Toggle green LED (PC7)
@@ -163,7 +170,6 @@ mod app {
         let _ = ferrite_sdk::metric_gauge!("uptime_seconds", *counter);
 
         // Encode heartbeat chunk (blue LED on during encoding)
-        // Uses direct encoding to avoid UploadManager's 8 KB stack allocation.
         gpiob.bsrr.write(|w| unsafe { w.bits(1 << 7) }); // blue on
         let mut buf: [u8; 256] = [0u8; 256];
         let mut len: usize = 0;
@@ -185,6 +191,15 @@ mod app {
         if len > 0 {
             defmt::info!("CHUNK:{=[u8]:x}", &buf[..len]);
         }
+
+        // Encode metric chunks every 5 seconds
+        if *counter % 5 == 0 {
+            ferrite_sdk::sdk::with_sdk(|state| {
+                state.encoder.encode_metrics(state.metrics.iter(), |chunk| {
+                    defmt::info!("CHUNK:{=[u8]:x}", chunk);
+                });
+            });
+        }
         gpiob
             .bsrr
             .write(|w| unsafe { w.bits(1 << (7 + 16)) }); // blue off
@@ -192,21 +207,5 @@ mod app {
         if *counter % 10 == 0 {
             defmt::info!("iteration {}", *counter);
         }
-
-        // Re-schedule
-        heartbeat::spawn_after(systick_monotonic::ExtU64::secs(1)).ok();
-    }
-
-    #[task]
-    fn metrics_report(_cx: metrics_report::Context) {
-        // Encode metric chunks
-        ferrite_sdk::sdk::with_sdk(|state| {
-            state.encoder.encode_metrics(state.metrics.iter(), |chunk| {
-                defmt::info!("CHUNK:{=[u8]:x}", chunk);
-            });
-        });
-
-        // Re-schedule
-        metrics_report::spawn_after(systick_monotonic::ExtU64::secs(5)).ok();
     }
 }

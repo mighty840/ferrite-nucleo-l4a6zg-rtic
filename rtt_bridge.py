@@ -65,9 +65,18 @@ def main():
     session.auth = (args.user, args.password)
 
     print(f"RTT Bridge: {CHIP} -> {args.server}")
-    print("Press Ctrl+C to stop\n", flush=True)
+    print("Flashing firmware...", flush=True)
 
-    cmd = ["probe-rs", "run", "--chip", CHIP, ELF_PATH]
+    # Flash and reset first — `probe-rs run` causes repeated resets on STM32L4
+    subprocess.run(
+        ["probe-rs", "download", "--chip", CHIP, ELF_PATH],
+        check=True,
+    )
+    subprocess.run(["probe-rs", "reset", "--chip", CHIP], check=True)
+    print("Attaching RTT (press Ctrl+C to stop)\n", flush=True)
+
+    # Attach without resetting to capture RTT output
+    cmd = ["probe-rs", "attach", "--chip", CHIP, ELF_PATH]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
